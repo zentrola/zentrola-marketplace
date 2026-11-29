@@ -401,6 +401,9 @@ async function testEnvironment(t, client, clientEnvironment, expectedKey = 'vk-t
     'issue_member_key',
     'set_member_status',
     'get_provider',
+    'list_knowledge_bases',
+    'list_knowledge_categories',
+    'search_knowledge_base',
     'generate_image',
   ])
   assert.deepEqual(listed.result.tools[0].inputSchema, {
@@ -1114,4 +1117,118 @@ test('client-specific MCP manifests pass explicit launch arguments', async () =>
     '${CLAUDE_PLUGIN_ROOT}/scripts/zentrola-mcp.mjs',
     '--client=claude',
   ])
+})
+
+async function callTool(rpc, id, name, argumentsValue = {}) {
+  return rpc(id, 'tools/call', { name, arguments: argumentsValue })
+}
+
+test('knowledge base tools list, browse categories, and search with the active key', async (t) => {
+  const requests = []
+  const api = await startApi(t, (request, response) => {
+    let raw = ''
+    request.setEncoding('utf8')
+    request.on('data', (chunk) => { raw += chunk })
+    request.on('end', () => {
+      requests.push({ method: request.method, url: request.url, authorization: request.headers.authorization, body: raw ? JSON.parse(raw) : undefined })
+      if (request.method === 'GET' && request.url === '/api/v1/me/knowledge-bases') {
+        respondJson(response, { code: 'OK', data: [
+          { id: '9', name: '员工手册', description: '人事制度', status: 'READY' },
+          { id: '8', name: '产品资料', description: '', status: 'REINDEXING' },
+        ] })
+      } else if (request.method === 'GET' && request.url === '/api/v1/me/knowledge-bases/9/categories') {
+        respondJson(response, { code: 'OK', data: [
+          { id: '3', parentId: null, depth: 1, name: '制度' },
+          { id: '4', parentId: '3', depth: 2, name: '考勤' },
+        ] })
+      } else if (request.method === 'POST' && request.url === '/api/v1/me/knowledge-bases/9/search') {
+        respondJson(response, { code: 'OK', data: {
+          mode: 'KEYWORD_ONLY', reindexing: true, progress: { done: 3, total: 4 }, rerankApplied: false,
+          results: [{
+            chunkId: '70', sourceType: 'FILE', sourceId: '5', title: '考勤制度', fileName: 'attendance.pdf',
+            categoryId: '4', categoryPath: ['制度', '考勤'], headingPath: '请假 > 年假', pageStart: 2, pageEnd: 3,
+            content: '年假 5 天', score: 0.0325,
+          }],
+        } })
+      } else {
+        respondJson(response, { code: 'NOT_FOUND' }, 404)
+      }
+    })
+  })
+  const { port } = api.address()
+  const { rpc } = startMcp(t, 'claude', { ZENTROLA_BASE_URL: `http://127.0.0.1:${port}/v1`, ZENTROLA_VIRTUAL_KEY: 'vk-kb-key' })
+  await initialize(rpc)
+
+  const bases = await callTool(rpc, 31, 'list_knowledge_bases')
+  assert.equal(bases.result.structuredContent.knowledgeBases.length, 2)
+  assert.match(bases.result.content[0].text, /员工手册 \(ID 9\): 人事制度/)
+  assert.match(bases.result.content[0].text, /产品资料 \(ID 8, reprocessing: results may be incomplete\)/)
+
+  const categories = await callTool(rpc, 32, 'list_knowledge_categories', { knowledgeBaseId: '9' })
+  assert.equal(categories.result.content[0].text, '- 制度 (ID 3)\n  - 考勤 (ID 4)')
+
+  const search = await callTool(rpc, 33, 'search_knowledge_base', { knowledgeBaseId: '9', query: '  年假有几天  ', categoryId: '3', topK: 3 })
+  const text = search.result.content[0].text
+  assert.match(text, /only keyword search was used/)
+  assert.match(text, /being reprocessed \(3\/4 processed\)/)
+  assert.match(text, /\[1\] 考勤制度 \(file attendance\.pdf, source ID 5, score 0\.0325\)/)
+  assert.match(text, /Location: 制度 \/ 考勤 > 请假 > 年假 > pages 2-3/)
+  assert.match(text, /年假 5 天/)
+  assert.equal(search.result.structuredContent.results[0].chunkId, '70')
+
+  assert.deepEqual(requests.map(({ method, url }) => `${method} ${url}`), [
+    'GET /api/v1/me/knowledge-bases',
+    'GET /api/v1/me/knowledge-bases/9/categories',
+    'POST /api/v1/me/knowledge-bases/9/search',
+  ])
+  assert.deepEqual(requests[2].body, { query: '年假有几天', categoryId: '3', topK: 3 })
+  assert.ok(requests.every((request) => request.authorization === 'Bearer vk-kb-key'))
+})
+
+test('knowledge base tools validate arguments before contacting Zentrola', async (t) => {
+  let requests = 0
+  const api = await startApi(t, (_request, response) => {
+    requests++
+    respondJson(response, { code: 'OK', data: [] })
+  })
+  const { port } = api.address()
+  const { rpc } = startMcp(t, 'codex', { ZENTROLA_BASE_URL: `http://127.0.0.1:${port}/v1`, ZENTROLA_VIRTUAL_KEY: 'vk-kb-key' })
+  await initialize(rpc)
+  const invalid = [
+    ['list_knowledge_bases', { limit: 5 }],
+    ['list_knowledge_categories', {}],
+    ['list_knowledge_categories', { knowledgeBaseId: '0' }],
+    ['search_knowledge_base', { knowledgeBaseId: '9' }],
+    ['search_knowledge_base', { knowledgeBaseId: '9', query: '   ' }],
+    ['search_knowledge_base', { knowledgeBaseId: '9', query: '字'.repeat(667) }],
+    ['search_knowledge_base', { knowledgeBaseId: '9', query: 'a\u0000b' }],
+    ['search_knowledge_base', { knowledgeBaseId: '9', query: 'x', topK: 21 }],
+    ['search_knowledge_base', { knowledgeBaseId: '9', query: 'x', categoryId: 'abc' }],
+    ['search_knowledge_base', { knowledgeBaseId: 9, query: 'x' }],
+    ['search_knowledge_base', { knowledgeBaseId: '9', query: 'x', model: 'gpt' }],
+  ]
+  for (const [index, [name, argumentsValue]] of invalid.entries()) {
+    const result = await callTool(rpc, 40 + index, name, argumentsValue)
+    assert.equal(result.result.isError, true, `${name} ${JSON.stringify(argumentsValue)}`)
+  }
+  assert.equal(requests, 0)
+})
+
+test('knowledge base tools explain missing access and exhausted quota without exposing the key', async (t) => {
+  const api = await startApi(t, (request, response) => {
+    request.resume()
+    request.on('end', () => {
+      if (request.url.endsWith('/categories')) respondJson(response, { code: 'NOT_FOUND', message: 'Object not found.' }, 404)
+      else respondJson(response, { code: 'BUDGET_EXCEEDED', message: 'quota' }, 429)
+    })
+  })
+  const { port } = api.address()
+  const { rpc } = startMcp(t, 'codex', { ZENTROLA_BASE_URL: `http://127.0.0.1:${port}/v1`, ZENTROLA_VIRTUAL_KEY: 'vk-secret-kb' })
+  await initialize(rpc)
+  const missing = await callTool(rpc, 61, 'list_knowledge_categories', { knowledgeBaseId: '10' })
+  assert.equal(missing.result.isError, true)
+  assert.match(missing.result.content[0].text, /HTTP 404, error code NOT_FOUND\).*no access/)
+  const exhausted = await callTool(rpc, 62, 'search_knowledge_base', { knowledgeBaseId: '9', query: '年假' })
+  assert.match(exhausted.result.content[0].text, /HTTP 429, error code BUDGET_EXCEEDED\).*quota/)
+  assert.doesNotMatch(missing.result.content[0].text + exhausted.result.content[0].text, /vk-secret-kb/)
 })

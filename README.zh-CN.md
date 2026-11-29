@@ -2,14 +2,14 @@
 
 [English](./README.md) | 简体中文
 
-Zentrola Plugin 与 Skill Marketplace。当前包含 `zentrola` 插件，可直接通过 Zentrola 生成图片、查询 Token 使用量与额度和当前服务商，并提供第三方 Skill 推荐入口。
+Zentrola Plugin 与 Skill Marketplace。当前包含 `zentrola` 插件，可直接通过 Zentrola 生成图片、查询 Token 使用量与额度和当前服务商、检索已授权的知识库，并提供第三方 Skill 推荐入口。
 
 ## 客户端入口
 
 | 客户端 | 安装后调用方式 |
 | --- | --- |
-| Claude Code | `/imagegen <描述>` 生成图片；`/usage` 查询用量；`/quota` 查询个人额度；`/upstream-quota openai` 查询服务商订阅额度；`/member-management <请求>` 查询分组、管理普通成员与 Key；`/provider gpt-5.6-sol` 查询服务商 |
-| Codex | `$zentrola:imagegen <描述>`、`$zentrola:usage`、`$zentrola:quota`、`$zentrola:upstream-quota openai`、`$zentrola:member-management <请求>` 或 `$zentrola:provider gpt-5.6-sol` |
+| Claude Code | `/imagegen <描述>` 生成图片；`/usage` 查询用量；`/quota` 查询个人额度；`/upstream-quota openai` 查询服务商订阅额度；`/member-management <请求>` 查询分组、管理普通成员与 Key；`/knowledge-base <问题>` 检索知识库；`/provider gpt-5.6-sol` 查询服务商 |
+| Codex | `$zentrola:imagegen <描述>`、`$zentrola:usage`、`$zentrola:quota`、`$zentrola:upstream-quota openai`、`$zentrola:member-management <请求>`、`$zentrola:knowledge-base <问题>` 或 `$zentrola:provider gpt-5.6-sol` |
 
 Codex 的自定义 prompt slash command 已废弃，普通 Skill 不能注册自定义 slash command；因此 Codex 使用带插件命名空间的原生 Skill 语法，如 `$zentrola:imagegen`。Claude Code 使用 `/imagegen` 等包装层，两端使用插件中相同的 Skill。
 
@@ -20,6 +20,8 @@ Codex 的自定义 prompt slash command 已废弃，普通 Skill 不能注册自
 `get_quota` 返回当前 UTC 月所有模型的 Token 总用量与个人额度；指定模型时，再返回个人与适用用户组中最小的剩余额度。`get_upstream_quota` 需要按 Key 单独授权，无需指定模型：一次请求返回该 Key 可路由到的全部服务商订阅号额度，每个账号一条，可按服务商名称（如 OpenAI）筛选。5 分钟内的快照直接返回，更早的账号按需向上游刷新。每个额度窗口给出窗口时长、剩余百分比，以及 UTC 和设备本地时区的重置时间。刷新失败时返回原快照并标为 `STALE`，附带刷新错误码；从未取得额度的账号返回 `UNKNOWN`。
 
 `list_groups` 列出启用分组，供创建成员时选择；`create_member` 创建普通成员并加入至少一个分组，同时签发已启用的首把 Virtual Key；`issue_member_key` 为已有普通成员签发 Key，不改变成员状态，停用成员返回 `MEMBER_DISABLED`；`set_member_status` 启用或停用普通成员，停用后该成员全部 Key 立即无法使用但不注销，启用要求成员至少有一把有效 Key。这些操作都要求调用方 Key 单独获得成员管理授权，不能操作调用者本人或持有管理授权的成员，不能创建管理员，也不会把管理权限授予新 Key。完整新 Key 只返回一次。
+
+`list_knowledge_bases` 列出当前 Key 可检索的知识库，`list_knowledge_categories` 列出某个知识库的分类，`search_knowledge_base` 用向量与关键词混合检索返回最相关的切块，并带上标题、标题路径、分类路径和 PDF 页码，供回答时注明出处。权限来自管理员在用户分组上授权的知识库，成员和应用的 Key 都可使用；没有权限、知识库不存在或已停用时返回 404。检索时问题向量化与重排序的 Token 计入 Key 所属成员或应用及授权分组的月度额度，额度用完返回 429 `BUDGET_EXCEEDED`。这些工具调用 `/api/v1/me/knowledge-bases` 系列接口，需要 Zentrola 服务端支持分组知识库授权。
 
 ## 目录结构
 
@@ -39,6 +41,7 @@ Codex 的自定义 prompt slash command 已废弃，普通 Skill 不能注册自
     ├── commands/quota.md                 # Claude /quota
     ├── commands/upstream-quota.md        # Claude /upstream-quota
     ├── commands/member-management.md     # Claude /member-management
+    ├── commands/knowledge-base.md        # Claude /knowledge-base
     ├── commands/provider.md              # Claude /provider
     ├── scripts/zentrola-mcp.mjs          # 统一的 Zentrola MCP server
     ├── skills
@@ -51,6 +54,7 @@ Codex 的自定义 prompt slash command 已废弃，普通 Skill 不能注册自
     │   ├── quota                         # 个人 Token 额度查询
     │   ├── upstream-quota                # 授权订阅额度查询
     │   ├── member-management             # 分组查询与明确请求的普通成员操作
+    │   ├── knowledge-base                # 检索已授权的知识库并注明出处
     │   ├── provider                      # 服务商查询流程
     │   │   ├── SKILL.md
     │   │   └── agents/openai.yaml
