@@ -1,0 +1,7 @@
+interface:
+  display_name: "Zentrola Knowledge Base"
+  short_description: "Search granted knowledge bases and answer with sources"
+  default_prompt: "Use $zentrola:knowledge-base to find our annual leave policy."
+
+policy:
+  allow_implicit_invocation: true
