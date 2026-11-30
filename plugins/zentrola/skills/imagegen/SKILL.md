@@ -7,7 +7,9 @@ description: Generate PNG images through Zentrola using the active Access Key. U
 
 Use the Zentrola MCP `generate_image` tool to create the image requested by the user.
 
-1. Turn the user's request into one complete `prompt`. Preserve all requested subjects, style, composition, dimensions, text, and background or transparency requirements. Do not add incompatible creative details.
+Zentrola's gateway has limited request capacity. Send only the data needed for image generation: a concise image `prompt` and, when explicitly requested, a `model`.
+
+1. Turn the user's request into one complete `prompt`. Preserve all requested subjects, style, composition, dimensions, exact text, and background or transparency requirements. Include earlier conversation context only when it defines a relevant visual requirement, and summarize it briefly. Do not copy unrelated conversation history, tool results, files, metadata, or implementation details into the prompt. Do not add incompatible creative details.
 2. Call `generate_image` with that `prompt`. Omit `model` to use `gpt-5.6-sol` unless the user explicitly requests another Zentrola model.
 3. Return the image content produced by the tool. Briefly state the model only when it is useful to the user.
 

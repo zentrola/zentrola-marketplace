@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 
 const protocolVersion = '2025-06-18'
-const serverInfo = { name: 'zentrola', version: '0.4.3' }
+const serverInfo = { name: 'zentrola', version: '0.5.0' }
 const usageTool = {
   name: 'get_usage',
   title: 'Get Zentrola usage',
@@ -199,7 +199,63 @@ const imageGenerationTool = {
   annotations: { readOnlyHint: false, destructiveHint: false, openWorldHint: true },
 }
 
-const tools = [usageTool, quotaTool, upstreamQuotaTool, listGroupsTool, createMemberTool, issueMemberKeyTool, setMemberStatusTool, providerTool, imageGenerationTool]
+const knowledgeBaseIdProperty = {
+  type: 'string',
+  pattern: '^[1-9][0-9]*$',
+  description: 'Knowledge base ID returned by list_knowledge_bases.',
+}
+
+const listKnowledgeBasesTool = {
+  name: 'list_knowledge_bases',
+  title: 'List searchable Zentrola knowledge bases',
+  description:
+    'List the knowledge bases this Access Key can search, newest first, with ID, name, description, and status. Access comes from the knowledge bases granted to the enabled groups of the Key owner (member or application).',
+  inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+}
+
+const listKnowledgeCategoriesTool = {
+  name: 'list_knowledge_categories',
+  title: 'List categories of a Zentrola knowledge base',
+  description:
+    'List the categories (up to 3 levels) of a searchable knowledge base. Use a returned category ID to restrict search_knowledge_base to that category and all its subcategories.',
+  inputSchema: {
+    type: 'object',
+    properties: { knowledgeBaseId: knowledgeBaseIdProperty },
+    required: ['knowledgeBaseId'],
+    additionalProperties: false,
+  },
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+}
+
+const searchKnowledgeBaseTool = {
+  name: 'search_knowledge_base',
+  title: 'Search a Zentrola knowledge base',
+  description:
+    'Search a knowledge base with hybrid vector and keyword retrieval and return the most relevant chunks with their source title, heading path, category path, and PDF page range. Embedding and rerank tokens count toward the caller\'s monthly quota.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      knowledgeBaseId: knowledgeBaseIdProperty,
+      query: {
+        type: 'string',
+        minLength: 1,
+        description: 'The question or keywords to search for; at most 2000 UTF-8 bytes.',
+      },
+      categoryId: {
+        type: 'string',
+        pattern: '^[1-9][0-9]*$',
+        description: 'Optional category ID from list_knowledge_categories; searches that category and its subcategories.',
+      },
+      topK: { type: 'integer', minimum: 1, maximum: 20, description: 'Number of chunks to return; defaults to 5.' },
+    },
+    required: ['knowledgeBaseId', 'query'],
+    additionalProperties: false,
+  },
+  annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+}
+
+const tools = [usageTool, quotaTool, upstreamQuotaTool, listGroupsTool, createMemberTool, issueMemberKeyTool, setMemberStatusTool, providerTool, listKnowledgeBasesTool, listKnowledgeCategoriesTool, searchKnowledgeBaseTool, imageGenerationTool]
 
 function send(message) {
   process.stdout.write(`${JSON.stringify(message)}\n`)
@@ -1188,6 +1244,167 @@ async function generateImage(argumentsValue) {
   }
 }
 
+const positiveId = /^[1-9][0-9]*$/
+
+function knowledgeArguments(value, toolName, allowed, required) {
+  if (value === null || typeof value !== 'object' || Array.isArray(value) ||
+      Object.keys(value).some((key) => !allowed.includes(key))) {
+    throw new Error(`${toolName} accepts only ${allowed.length ? allowed.join(', ') : 'no arguments'}.`)
+  }
+  for (const key of required) {
+    if (value[key] === undefined) throw new Error(`${key} is required.`)
+  }
+  for (const key of ['knowledgeBaseId', 'categoryId']) {
+    if (value[key] !== undefined && (typeof value[key] !== 'string' || !positiveId.test(value[key]))) {
+      throw new Error(`Invalid ${key}: use an ID returned by Zentrola.`)
+    }
+  }
+  if (value.query !== undefined) {
+    if (typeof value.query !== 'string' || !value.query.trim()) throw new Error('query must be a non-empty string.')
+    // Match the server: at most 2000 UTF-8 bytes after trimming, valid UTF-8, and no NUL characters.
+    const query = value.query.trim()
+    const encoded = Buffer.from(query, 'utf8')
+    if (encoded.length > 2000 || encoded.toString('utf8') !== query || query.includes('\0')) {
+      throw new Error('Invalid query: use at most 2000 UTF-8 bytes of text.')
+    }
+  }
+  if (value.topK !== undefined && (!Number.isInteger(value.topK) || value.topK < 1 || value.topK > 20)) {
+    throw new Error('topK must be an integer from 1 to 20.')
+  }
+  return value
+}
+
+// knowledgeRequest performs a read-only knowledge base request; search embeds the query and may rerank, so it allows longer.
+async function knowledgeRequest(resource, { method = 'GET', body, timeoutMs = 15_000 } = {}) {
+  const { baseURL, apiKey, suffix } = await pairFromCurrentClient()
+  const endpoint = meEndpoint(baseURL, suffix, resource)
+  const headers = { Accept: 'application/json', Authorization: `Bearer ${apiKey}` }
+  if (body !== undefined) headers['Content-Type'] = 'application/json'
+  let response
+  try {
+    response = await fetch(endpoint, {
+      method,
+      headers,
+      body: body === undefined ? undefined : JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+  } catch (error) {
+    if (error?.name === 'TimeoutError') throw new Error('The connection to Zentrola timed out.')
+    throw new Error('Unable to connect to the Zentrola service.')
+  }
+  let payload
+  try { payload = await response.json() }
+  catch { throw new Error(`Zentrola returned an unreadable response (HTTP ${response.status}).`) }
+  if (!response.ok) {
+    const code = typeof payload?.code === 'string' ? `, error code ${payload.code}` : ''
+    const hint = response.status === 404
+      ? ' The knowledge base or category does not exist, is disabled, or this Key has no access to it.'
+      : response.status === 429 && payload?.code === 'BUDGET_EXCEEDED'
+        ? ' The monthly token quota of this Key owner or of a group granting the knowledge base is used up.'
+        : ''
+    throw new Error(`The Zentrola knowledge base request failed (HTTP ${response.status}${code}).${hint}`)
+  }
+  return payload?.data
+}
+
+const knowledgeStatuses = ['READY', 'REINDEXING', 'DISABLED']
+
+async function listKnowledgeBases(argumentsValue) {
+  knowledgeArguments(argumentsValue, 'list_knowledge_bases', [], [])
+  const data = await knowledgeRequest('knowledge-bases')
+  if (!Array.isArray(data) || data.some((base) => typeof base?.id !== 'string' || typeof base?.name !== 'string' ||
+      typeof base?.description !== 'string' || !knowledgeStatuses.includes(base?.status))) {
+    throw new Error('Zentrola returned invalid knowledge base data.')
+  }
+  const lines = data.length
+    ? data.map((base) => {
+      const status = base.status === 'REINDEXING' ? ', reprocessing: results may be incomplete' : ''
+      return `${base.name} (ID ${base.id}${status})${base.description ? `: ${base.description}` : ''}`
+    })
+    : ['No knowledge bases are available to this Key. An administrator must grant a knowledge base to one of its groups.']
+  return { content: [{ type: 'text', text: lines.join('\n') }], structuredContent: { knowledgeBases: data } }
+}
+
+async function listKnowledgeCategories(argumentsValue) {
+  const { knowledgeBaseId } = knowledgeArguments(argumentsValue, 'list_knowledge_categories', ['knowledgeBaseId'], ['knowledgeBaseId'])
+  const data = await knowledgeRequest(`knowledge-bases/${knowledgeBaseId}/categories`)
+  if (!Array.isArray(data) || data.some((category) => typeof category?.id !== 'string' || typeof category?.name !== 'string' ||
+      !Number.isInteger(category?.depth) || (category.parentId !== null && typeof category.parentId !== 'string'))) {
+    throw new Error('Zentrola returned invalid category data.')
+  }
+  // Categories arrive ordered by depth; print them as an indented tree.
+  const children = new Map()
+  for (const category of data) {
+    const key = category.parentId ?? ''
+    if (!children.has(key)) children.set(key, [])
+    children.get(key).push(category)
+  }
+  const lines = []
+  const visit = (parentId, depth) => {
+    for (const category of children.get(parentId) ?? []) {
+      lines.push(`${'  '.repeat(depth)}- ${category.name} (ID ${category.id})`)
+      if (depth < 3) visit(category.id, depth + 1)
+    }
+  }
+  visit('', 0)
+  if (!lines.length) lines.push('This knowledge base has no categories.')
+  return { content: [{ type: 'text', text: lines.join('\n') }], structuredContent: { categories: data } }
+}
+
+function validSearchHit(hit) {
+  return hit !== null && typeof hit === 'object' && typeof hit.chunkId === 'string' &&
+    ['ARTICLE', 'FILE'].includes(hit.sourceType) && typeof hit.sourceId === 'string' &&
+    typeof hit.title === 'string' && typeof hit.content === 'string' && typeof hit.headingPath === 'string' &&
+    Array.isArray(hit.categoryPath) && hit.categoryPath.every((name) => typeof name === 'string') &&
+    Number.isFinite(hit.score) &&
+    (hit.pageStart == null || Number.isInteger(hit.pageStart)) && (hit.pageEnd == null || Number.isInteger(hit.pageEnd)) &&
+    (hit.fileName == null || typeof hit.fileName === 'string')
+}
+
+function formatSearchHit(hit, index) {
+  const location = []
+  if (hit.categoryPath.length) location.push(hit.categoryPath.join(' / '))
+  if (hit.headingPath) location.push(hit.headingPath)
+  if (hit.pageStart != null) {
+    location.push(hit.pageEnd != null && hit.pageEnd !== hit.pageStart ? `pages ${hit.pageStart}-${hit.pageEnd}` : `page ${hit.pageStart}`)
+  }
+  const source = hit.sourceType === 'FILE' ? `file ${hit.fileName ?? hit.title}` : 'article'
+  return [
+    `[${index + 1}] ${hit.title} (${source}, source ID ${hit.sourceId}, score ${Math.round(hit.score * 10000) / 10000})`,
+    ...(location.length ? [`Location: ${location.join(' > ')}`] : []),
+    hit.content,
+  ].join('\n')
+}
+
+async function searchKnowledgeBase(argumentsValue) {
+  const { knowledgeBaseId, query, categoryId, topK } = knowledgeArguments(
+    argumentsValue, 'search_knowledge_base', ['knowledgeBaseId', 'query', 'categoryId', 'topK'], ['knowledgeBaseId', 'query'],
+  )
+  const body = { query: query.trim() }
+  if (categoryId !== undefined) body.categoryId = categoryId
+  if (topK !== undefined) body.topK = topK
+  const data = await knowledgeRequest(`knowledge-bases/${knowledgeBaseId}/search`, { method: 'POST', body, timeoutMs: 60_000 })
+  if (!data || typeof data !== 'object' || !['HYBRID', 'VECTOR_ONLY', 'KEYWORD_ONLY'].includes(data.mode) ||
+      typeof data.reindexing !== 'boolean' || !Array.isArray(data.results) || !data.results.every(validSearchHit)) {
+    throw new Error('Zentrola returned invalid search data.')
+  }
+  const notes = []
+  if (data.mode === 'KEYWORD_ONLY') notes.push('Note: the question could not be embedded, so only keyword search was used.')
+  if (data.mode === 'VECTOR_ONLY') notes.push('Note: no usable keywords were found, so only vector search was used.')
+  if (data.reindexing) {
+    const progress = data.progress && Number.isInteger(data.progress.done) && Number.isInteger(data.progress.total)
+      ? ` (${data.progress.done}/${data.progress.total} processed)` : ''
+    notes.push(`Note: the knowledge base is being reprocessed${progress}; results cover processed content only.`)
+  }
+  const blocks = data.results.length
+    ? data.results.map(formatSearchHit)
+    : ['No matching content was found in this knowledge base.']
+  return {
+    content: [{ type: 'text', text: [...notes, ...blocks].join('\n\n') }],
+    structuredContent: data,
+  }
+}
+
 const toolHandlers = new Map([
   [usageTool.name, getUsage],
   [quotaTool.name, getQuota],
@@ -1197,6 +1414,9 @@ const toolHandlers = new Map([
   [issueMemberKeyTool.name, issueMemberKey],
   [setMemberStatusTool.name, setMemberStatus],
   [providerTool.name, getProvider],
+  [listKnowledgeBasesTool.name, listKnowledgeBases],
+  [listKnowledgeCategoriesTool.name, listKnowledgeCategories],
+  [searchKnowledgeBaseTool.name, searchKnowledgeBase],
   [imageGenerationTool.name, generateImage],
 ])
 
@@ -1212,7 +1432,7 @@ async function handle(request) {
           capabilities: { tools: { listChanged: false } },
           serverInfo,
           instructions:
-            'Use get_usage for token consumption, get_quota for current-month personal and model quota, get_upstream_quota for authorized provider subscription quota snapshots, list_groups, create_member, issue_member_key, and set_member_status for explicitly requested member management, get_provider for a model provider, and generate_image to create a PNG. Management tools require individual Key authorization and return a Key only once. All tools reuse the active client configuration.',
+            'Use get_usage for token consumption, get_quota for current-month personal and model quota, get_upstream_quota for authorized provider subscription quota snapshots, list_groups, create_member, issue_member_key, and set_member_status for explicitly requested member management, get_provider for a model provider, list_knowledge_bases, list_knowledge_categories, and search_knowledge_base to look up content in granted knowledge bases, and generate_image to create a PNG. Management tools require individual Key authorization and return a Key only once. All tools reuse the active client configuration.',
         },
       })
       return
