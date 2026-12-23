@@ -9,6 +9,7 @@ import { fileURLToPath } from 'node:url'
 import test from 'node:test'
 
 const script = fileURLToPath(new URL('../scripts/zentrola-mcp.mjs', import.meta.url))
+const fixedClock = fileURLToPath(new URL('./fixtures/fixed-clock.cjs', import.meta.url))
 const pluginRoot = fileURLToPath(new URL('..', import.meta.url))
 const protocolVersion = '2025-06-18'
 const emptyClientEnvironment = {
@@ -57,14 +58,15 @@ function successBody() {
   }
 }
 
-function startMcp(t, client, clientEnvironment = {}) {
-  const args = [script]
+function startMcp(t, client, clientEnvironment = {}, now = undefined) {
+  const args = now ? ['--require', fixedClock, script] : [script]
   if (client) args.push(`--client=${client}`)
   const child = spawn(process.execPath, args, {
     env: {
       ...process.env,
       ...emptyClientEnvironment,
       ...clientEnvironment,
+      ...(now ? { ZENTROLA_TEST_NOW: now } : {}),
     },
     stdio: ['pipe', 'pipe', 'pipe'],
   })
@@ -363,6 +365,9 @@ async function readRequestBody(request) {
 }
 
 async function testEnvironment(t, client, clientEnvironment, expectedKey = 'vk-test-key') {
+  const from = '2026-08-31T16:00:00.000Z'
+  const to = '2026-09-15T03:20:00.000Z'
+  const usageURL = `/api/v1/me/usage?${new URLSearchParams({ from, to })}`
   const requests = []
   const api = await startApi(t, (request, response) => {
     requests.push({
@@ -371,8 +376,8 @@ async function testEnvironment(t, client, clientEnvironment, expectedKey = 'vk-t
       authorization: request.headers.authorization ?? '',
     })
     assert.equal(request.method, 'GET')
-    if (request.url === '/api/v1/me/usage') {
-      respondJson(response, successBody())
+    if (request.url === usageURL) {
+      respondJson(response, { code: 'OK', data: { tokens: 156000, from, to } })
       return
     }
     if (request.url === '/api/v1/me/provider?model=gpt-5.6-sol') {
@@ -382,7 +387,7 @@ async function testEnvironment(t, client, clientEnvironment, expectedKey = 'vk-t
     respondJson(response, { code: 'NOT_FOUND' }, 404)
   })
   const { port } = api.address()
-  const { rpc } = startMcp(t, client, { TZ: 'Asia/Shanghai', ...clientEnvironment(port) })
+  const { rpc } = startMcp(t, client, { TZ: 'Asia/Shanghai', ...clientEnvironment(port) }, to)
 
   const initialized = await initialize(rpc)
   assert.equal(initialized.result.protocolVersion, protocolVersion)
@@ -478,15 +483,17 @@ async function testEnvironment(t, client, clientEnvironment, expectedKey = 'vk-t
 
   const called = await callUsage(rpc)
   assert.deepEqual(called.result.structuredContent, {
-    ...successBody().data,
+    tokens: 156000,
+    from,
+    to,
     timezone: 'Asia/Shanghai',
-    fromLocal: '2026-09-01T08:00:00+08:00',
+    fromLocal: '2026-09-01T00:00:00+08:00',
     toLocal: '2026-09-15T11:20:00+08:00',
   })
   assert.match(called.result.content[0].text, /Current-month token usage: 156,000/)
   assert.match(
     called.result.content[0].text,
-    /Reporting period start: 2026-09-01T08:00:00\+08:00 \(Asia\/Shanghai\)/,
+    /Reporting period start: 2026-09-01T00:00:00\+08:00 \(Asia\/Shanghai\)/,
   )
   const provider = await callProvider(rpc)
   assert.deepEqual(provider.result.structuredContent, { name: 'Zentrola' })
@@ -494,7 +501,7 @@ async function testEnvironment(t, client, clientEnvironment, expectedKey = 'vk-t
   assert.deepEqual(requests, [
     {
       method: 'GET',
-      url: '/api/v1/me/usage',
+      url: usageURL,
       authorization: `Bearer ${expectedKey}`,
     },
     {
@@ -719,6 +726,91 @@ test('generate_image rejects an incomplete SSE stream', async (t) => {
   const called = await callImage(rpc)
   assert.equal(called.result.isError, true)
   assert.match(called.result.content[0].text, /ended before response\.completed/)
+})
+
+test('get_usage defaults to the current calendar month in the device time zone', async (t) => {
+  const cases = [
+    {
+      name: 'mid-month east of UTC',
+      timezone: 'Asia/Shanghai',
+      now: '2026-12-23T07:30:15.250Z',
+      from: '2026-11-30T16:00:00.000Z',
+      fromLocal: '2026-12-01T00:00:00+08:00',
+    },
+    {
+      name: 'new local month while UTC is still in the previous month',
+      timezone: 'Asia/Shanghai',
+      now: '2026-11-30T23:59:59.000Z',
+      from: '2026-11-30T16:00:00.000Z',
+      fromLocal: '2026-12-01T00:00:00+08:00',
+    },
+    {
+      name: 'last instant of the previous local month',
+      timezone: 'Asia/Shanghai',
+      now: '2026-11-30T15:59:59.999Z',
+      from: '2026-10-31T16:00:00.000Z',
+      fromLocal: '2026-11-01T00:00:00+08:00',
+    },
+    {
+      name: 'exact local month boundary keeps a non-empty range',
+      timezone: 'Asia/Shanghai',
+      now: '2026-11-30T16:00:00.000Z',
+      from: '2026-11-30T16:00:00.000Z',
+      to: '2026-11-30T16:00:00.001Z',
+      fromLocal: '2026-12-01T00:00:00+08:00',
+    },
+    {
+      name: 'January while UTC is still in the previous year',
+      timezone: 'Asia/Shanghai',
+      now: '2026-12-31T20:00:00.000Z',
+      from: '2026-12-31T16:00:00.000Z',
+      fromLocal: '2027-01-01T00:00:00+08:00',
+    },
+    {
+      name: 'previous local month west of UTC while UTC is already in the next month',
+      timezone: 'America/New_York',
+      now: '2027-01-01T03:00:00.000Z',
+      from: '2026-12-01T05:00:00.000Z',
+      fromLocal: '2026-12-01T00:00:00-05:00',
+    },
+    {
+      name: 'offset at the month start rather than the current offset',
+      timezone: 'America/New_York',
+      now: '2026-11-15T12:00:00.000Z',
+      from: '2026-11-01T04:00:00.000Z',
+      fromLocal: '2026-11-01T00:00:00-04:00',
+    },
+    {
+      name: 'UTC device',
+      timezone: 'UTC',
+      now: '2026-12-23T07:30:00.000Z',
+      from: '2026-12-01T00:00:00.000Z',
+      fromLocal: '2026-12-01T00:00:00Z',
+    },
+  ]
+  for (const { name, timezone, now, from, to = now, fromLocal } of cases) {
+    await t.test(name, async (t) => {
+      let query
+      const api = await startApi(t, (request, response) => {
+        query = Object.fromEntries(new URL(request.url, 'http://127.0.0.1').searchParams)
+        respondJson(response, { code: 'OK', data: { tokens: 42000, ...query } })
+      })
+      const { rpc } = startMcp(t, 'codex', {
+        TZ: timezone,
+        OPENAI_BASE_URL: `http://127.0.0.1:${api.address().port}/v1`,
+        OPENAI_API_KEY: 'vk-test-key',
+      }, now)
+      await initialize(rpc)
+
+      const called = await callUsage(rpc)
+
+      assert.deepEqual(query, { from, to })
+      assert.equal(called.result.structuredContent.timezone, timezone)
+      // Node.js versions differ in rendering a zero offset as Z or +00:00.
+      assert.equal(called.result.structuredContent.fromLocal.replace('+00:00', 'Z'), fromLocal)
+      assert.match(called.result.content[0].text, /^Current-month token usage: 42,000/)
+    })
+  }
 })
 
 test('get_usage passes an explicit RFC3339 range to Zentrola', async (t) => {

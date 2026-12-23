@@ -1,6 +1,6 @@
 {
   "name": "zentrola",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "Generate images, query Zentrola account information, search granted knowledge bases, and manage ordinary members with an authorized Key.",
   "author": {
     "name": "Zentrola"

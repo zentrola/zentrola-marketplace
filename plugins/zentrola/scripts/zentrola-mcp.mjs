@@ -6,12 +6,12 @@ import { join } from 'node:path'
 import process from 'node:process'
 
 const protocolVersion = '2025-06-18'
-const serverInfo = { name: 'zentrola', version: '0.5.0' }
+const serverInfo = { name: 'zentrola', version: '0.5.1' }
 const usageTool = {
   name: 'get_usage',
   title: 'Get Zentrola usage',
   description:
-    'Query token usage for the user associated with the active Zentrola Access Key. Omit both inputs for the current UTC month through now, or provide both UTC RFC3339 timestamps ending in Z for a custom half-open range [from, to).',
+    'Query token usage for the user associated with the active Zentrola Access Key. Omit both inputs for the current calendar month in the device time zone through now, or provide both UTC RFC3339 timestamps ending in Z for a custom half-open range [from, to). get_quota counts by UTC calendar month, so its current-month usage can differ slightly.',
   inputSchema: {
     type: 'object',
     properties: {
@@ -576,6 +576,14 @@ function normalizeUsageRange(argumentsValue) {
   return { from: from.timestamp, to: to.timestamp }
 }
 
+function currentLocalMonthRange() {
+  const now = new Date()
+  const monthStart = new Date(now.getFullYear(), now.getMonth(), 1)
+  // The service rejects empty ranges, which would otherwise occur exactly at the month boundary.
+  const end = new Date(Math.max(now.getTime(), monthStart.getTime() + 1))
+  return { from: monthStart.toISOString(), to: end.toISOString() }
+}
+
 function meEndpoint(baseURL, suffix, resource) {
   let url
   try {
@@ -598,10 +606,8 @@ function meEndpoint(baseURL, suffix, resource) {
 
 function usageEndpoint(baseURL, suffix, range) {
   const url = meEndpoint(baseURL, suffix, 'usage')
-  if (range) {
-    url.searchParams.set('from', range.from)
-    url.searchParams.set('to', range.to)
-  }
+  url.searchParams.set('from', range.from)
+  url.searchParams.set('to', range.to)
   return url
 }
 
@@ -786,7 +792,8 @@ function redactSecret(value, secret) {
 }
 
 async function getUsage(argumentsValue) {
-  const range = normalizeUsageRange(argumentsValue)
+  const customRange = normalizeUsageRange(argumentsValue)
+  const range = customRange ?? currentLocalMonthRange()
   const { baseURL, apiKey, suffix } = await pairFromCurrentClient()
   const endpoint = usageEndpoint(baseURL, suffix, range)
   let response
@@ -827,7 +834,7 @@ async function getUsage(argumentsValue) {
   const toLocal = formatDeviceTimestamp(data.to, timezone)
 
   const text = [
-    `${range ? 'Token usage' : 'Current-month token usage'}: ${data.tokens.toLocaleString('en-US')}`,
+    `${customRange ? 'Token usage' : 'Current-month token usage'}: ${data.tokens.toLocaleString('en-US')}`,
     `Reporting period start: ${fromLocal} (${timezone})`,
     `Reporting cutoff: ${toLocal} (${timezone})`,
   ].join('\n')
