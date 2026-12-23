@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import process from 'node:process'
 
 const protocolVersion = '2025-06-18'
-const serverInfo = { name: 'zentrola', version: '0.5.0' }
+const serverInfo = { name: 'zentrola', version: '0.5.1' }
 const usageTool = {
   name: 'get_usage',
   title: 'Get Zentrola usage',
