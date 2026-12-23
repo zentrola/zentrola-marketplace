@@ -11,7 +11,7 @@ Query the current Zentrola user's actual token usage for the current month or a 
 
 1. Determine whether the user requested the default current month or an explicit time range.
 2. Call the `get_usage` tool provided by the Zentrola MCP:
-   - For the default current month, omit both `from` and `to` so the service uses its current UTC-month default.
+   - For the default current month, omit both `from` and `to`. The tool then queries from 00:00 on the first day of the current month in the device time zone through now.
    - For an explicit range, supply both `from` and `to` as UTC RFC3339 timestamps ending in `Z`. Offset forms such as `+08:00` are not accepted. `from` is inclusive and `to` is exclusive.
 3. Resolve relative or natural-language dates using the user's current timezone and the current date supplied by the runtime. Convert both resulting instants to UTC RFC3339 values ending in `Z` before calling the tool.
    - Preserve explicit times exactly.
@@ -19,7 +19,8 @@ Query the current Zentrola user's actual token usage for the current month or a 
    - For a range ending at "now", use the current instant as `to`.
    - Do not send a range longer than 366 days. Ask for clarification when the requested boundaries cannot be resolved reliably.
 4. Present the returned token usage, reporting period start, and reporting cutoff in the user's current language. Use `fromLocal`, `toLocal`, and `timezone` for display; keep the raw UTC `from` and `to` only for machine-readable processing or when the user explicitly asks for UTC.
-5. Report only data actually returned by the tool. Do not add a quota, balance, cost, reset time, or assumptions about missing data.
+5. If the user compares this result with `get_quota`, explain that the monthly quota still counts and resets by UTC calendar month, so the two current-month usage values can differ slightly.
+6. Report only data actually returned by the tool. Do not add a quota, balance, cost, reset time, or assumptions about missing data.
 
 ## Authentication and fallback behavior
 
